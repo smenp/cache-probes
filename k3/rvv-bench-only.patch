@@ -1,0 +1,48 @@
+Selects which of rvv-bench's instruction benchmarks run: RVV_BENCH_ONLY lists instruction texts separated by '|',
+and only the tail- and mask-agnostic tables run. Applies to https://github.com/camel-cdr/rvv-bench at commit
+d661467d6328fb727965a2af6dd84454cc0a9fc1 (git apply). rvv-bench is Copyright (c) 2025 Olaf Bernstein under the MIT
+License (its LICENSE file); this patch modifies instructions/rvv/main.c under that licence.
+
+--- a/instructions/rvv/main.c	2026-12-02 17:58:42.420924887 +0100
++++ b/instructions/rvv/main.c	2026-12-02 17:58:42.457401852 +0100
+@@ -91,6 +91,21 @@
+ static unsigned char heap[1 + MAX_MEM + MEM_ALIGN];
+ #endif
+ 
++/* RVV_BENCH_ONLY, when set: a list of instruction texts separated by '|'; a benchmark runs only when its name
++ * starts with one of them. */
++static int
++selected(char const *name)
++{
++	char const *list = getenv("RVV_BENCH_ONLY");
++	if (!list) return 1;
++	while (*list) {
++		size_t length = strcspn(list, "|");
++		if (length && !strncmp(name, list, length)) return 1;
++		list += length + (list[length] == '|');
++	}
++	return 0;
++}
++
+ int
+ main(void)
+ {
+@@ -110,7 +125,7 @@
+ 
+ 	ux vlarr[] = { 0, 1 };
+ 	for (ux i = 0; i < 2; ++i) {
+-		for (ux j = 4; j--; ) {
++		for (ux j = 3; j == 3; j = 0) { /* the tail- and mask-agnostic tables alone */
+ 			print("\n");
+ 			if (vlarr[i] != 0)
+ 				print("vl=")(u,vlarr[i]);
+@@ -119,7 +134,8 @@
+ 			print(s,j & 2 ? " ta" : " tu")(s,j & 1 ? " ma" : " mu")("\n\n");
+ 			char const *name = &bench_names;
+ 			for (ux bIdx = 0; *name; ++bIdx) {
+-				run_all_types(name, bIdx, vlarr[i], j >> 1, j & 1);
++				if (selected(name))
++					run_all_types(name, bIdx, vlarr[i], j >> 1, j & 1);
+ 				while (*name++);
+ 			}
+ 		}

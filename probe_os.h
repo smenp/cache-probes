@@ -1,4 +1,4 @@
-/* probe_os.h: what the three probes ask of the operating system and the compiler, one #if block per OS.
+/* probe_os.h: what the probes ask of the operating system and the compiler, one #if block per OS.
  *
  *   now()              seconds, a monotonic clock (clock_gettime, clock_gettime_nsec_np, QueryPerformanceCounter)
  *   clock_granularity  the least nonzero step between two reads of now()
@@ -11,7 +11,15 @@
  *   peak_rss_kib()     the process's peak resident memory
  *
  * And 16-byte vectors for loads and stores of exactly 16 bytes: GCC vector extensions where the compiler has them,
- * SSE2 or NEON intrinsics under MSVC. */
+ * SSE2 or NEON intrinsics under MSVC.
+ *
+ * Linux on RISC-V adds what the vector-load probes (vload_probe, vxfer_probe, vshare_probe) ask:
+ *   cycles_open()      this thread's user-mode cycle counter, read without a system call (cycles_now) or through
+ *                      the kernel across context switches (cycles_total); vlenb() the vector register's bytes
+ *   cpu_field(cpu, k)  a field of /proc/cpuinfo for one logical CPU (uarch, marchid, ...)
+ *   pin(cpu)           this thread on one named logical CPU
+ *   local_blocks()     the blocks of a vendor local-memory device (/dev/tcm, SpacemiT K3), each with its physical
+ *                      range and the CPUs it serves; map_local(block) maps one into the process */
 #ifndef PROBE_OS_H
 #define PROBE_OS_H
 
@@ -37,6 +45,12 @@
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__riscv)
+#include <fcntl.h>
+#include <linux/perf_event.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -384,6 +398,161 @@ static inline unsigned os_caches(struct cache *out) {
   }
   if (count == 0) printf("os cache: sysfs has no cache entries for cpu%d\n", cpu);
   return count ? count : dt_caches(out);
+}
+#endif
+
+#if defined(__linux__) && defined(__riscv)
+/* rdcycle traps on kernels that keep the cycle CSR from user mode. Linux instead maps a perf cycles event to some
+ * hardware counter and, once the event's page is mapped (sysctl kernel.perf_user_access 1, the default), lets the
+ * thread read that counter: the page's `index` is the counter's number plus one. csrr takes its CSR as an immediate,
+ * so the read dispatches over every counter number user mode may be granted (cycle, hpmcounter3-31; 1 is time and 2
+ * instret). The count excludes kernel time. A context switch reprograms the counter, so a cycles_now bracket that
+ * spans one is wrong: callers keep brackets short and take medians, or use cycles_total. */
+struct cycle_counter {
+  int fd;
+  unsigned csr;           /* 0: cycle; n: hpmcounter<n> */
+  uint64_t bracket_cost;  /* what a bracket around nothing reads, the median of 101 */
+};
+#define PROBE_CSR_CASE(n) \
+  case n: __asm__ volatile("csrr %0, " #n " + 0xc00" : "=r"(v)); break;
+static inline uint64_t cycles_now(const struct cycle_counter *c) {
+  uint64_t v = 0;
+  switch (c->csr) {
+    PROBE_CSR_CASE(0) PROBE_CSR_CASE(3) PROBE_CSR_CASE(4) PROBE_CSR_CASE(5) PROBE_CSR_CASE(6) PROBE_CSR_CASE(7)
+    PROBE_CSR_CASE(8) PROBE_CSR_CASE(9) PROBE_CSR_CASE(10) PROBE_CSR_CASE(11) PROBE_CSR_CASE(12) PROBE_CSR_CASE(13)
+    PROBE_CSR_CASE(14) PROBE_CSR_CASE(15) PROBE_CSR_CASE(16) PROBE_CSR_CASE(17) PROBE_CSR_CASE(18) PROBE_CSR_CASE(19)
+    PROBE_CSR_CASE(20) PROBE_CSR_CASE(21) PROBE_CSR_CASE(22) PROBE_CSR_CASE(23) PROBE_CSR_CASE(24) PROBE_CSR_CASE(25)
+    PROBE_CSR_CASE(26) PROBE_CSR_CASE(27) PROBE_CSR_CASE(28) PROBE_CSR_CASE(29) PROBE_CSR_CASE(30) PROBE_CSR_CASE(31)
+  }
+  return v;
+}
+static inline uint64_t cycles_total(const struct cycle_counter *c) {
+  uint64_t v = 0;
+  if (read(c->fd, &v, sizeof v) != sizeof v) return 0;
+  return v;
+}
+static inline int by_value(const void *a, const void *b) {
+  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+  return (x > y) - (x < y);
+}
+/* This thread's user-mode cycles event, read through the kernel alone (cycles_total). Exits when there is none. */
+static inline struct cycle_counter cycles_open_kernel(void) {
+  struct perf_event_attr a;
+  memset(&a, 0, sizeof a);
+  a.size = sizeof a;
+  a.type = PERF_TYPE_HARDWARE;
+  a.config = PERF_COUNT_HW_CPU_CYCLES;
+  a.exclude_kernel = 1;
+  a.exclude_hv = 1;
+  struct cycle_counter c = {(int)syscall(SYS_perf_event_open, &a, 0, -1, -1, 0), 0, 0};
+  if (c.fd < 0) {
+    perror("cycles: perf_event_open");
+    exit(1);
+  }
+  return c;
+}
+/* The same event, also read without a system call (cycles_now). Exits when the kernel grants no user read: every
+ * probe that asks needs it. Only the thread that opened the event reads it (a second thread of the process reading
+ * its own event is not promised the same counter), so threaded probes use cycles_open_kernel. */
+static inline struct cycle_counter cycles_open(void) {
+  struct cycle_counter c = cycles_open_kernel();
+  struct perf_event_mmap_page *page =
+      c.fd < 0 ? MAP_FAILED : mmap(NULL, page_size(), PROT_READ, MAP_SHARED, c.fd, 0);
+  if (page == MAP_FAILED || !page->cap_user_rdpmc || page->index == 0 || page->index > 32 || page->index == 2 ||
+      page->index == 3) {
+    fprintf(stderr, "cycles: no user-readable cycle counter (perf_event_open, kernel.perf_user_access)\n");
+    exit(1);
+  }
+  c.csr = page->index - 1;
+  uint64_t empty[101];
+  for (int i = 0; i < 101; ++i) {
+    uint64_t t0 = cycles_now(&c);
+    empty[i] = cycles_now(&c) - t0;
+  }
+  qsort(empty, 101, sizeof *empty, by_value);
+  c.bracket_cost = empty[50];
+  return c;
+}
+static inline long vlenb(void) {
+  long b;
+  __asm__ volatile("csrr %0, vlenb" : "=r"(b));
+  return b;
+}
+/* The value of field `key` in /proc/cpuinfo's record for logical CPU `cpu`, or "?". */
+static inline void cpu_field(int cpu, const char *key, char *out, size_t room) {
+  FILE *f = fopen("/proc/cpuinfo", "r");
+  char text[512];
+  int current = -1;
+  size_t k = strlen(key);
+  snprintf(out, room, "?");
+  while (f && fgets(text, sizeof text, f)) {
+    if (sscanf(text, "processor : %d", &current) == 1) continue;
+    char *colon = strchr(text, ':');
+    if (current == cpu && colon && strncmp(text, key, k) == 0 && (text[k] == ' ' || text[k] == '\t')) {
+      colon += 1 + strspn(colon + 1, " \t");
+      colon[strcspn(colon, "\n")] = 0;
+      snprintf(out, room, "%s", colon);
+      break;
+    }
+  }
+  if (f) fclose(f);
+}
+static inline int pin(int cpu) {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(cpu, &set);
+  return sched_setaffinity(0, sizeof set, &set);
+}
+/* The vendor local-memory device of the SpacemiT K3 (/dev/tcm): equal blocks, block b at file offset b x block size,
+ * each with its physical range and the CPUs its device-tree node names; ioctl numbers as the vendor driver defines
+ * them. The mapping takes the process's default page attributes, so the platform's memory attributes for that
+ * physical range decide whether caches hold it. */
+struct local_block {
+  uint64_t phys, size, cpus;
+};
+struct tcm_info {
+  void *base;
+  size_t block_size, block_num;
+};
+struct tcm_block_info {
+  uint32_t block_id, reserved;
+  uint64_t phys, size, cpu_affinity_mask;
+};
+#define TCM_INFO_GET _IOR('c', 7, int)
+#define TCM_BLOCK_INFO_GET _IOWR('c', 9, int)
+enum { most_local_blocks = 64 };
+/* The device's blocks, printed as "local memory:" lines; 0 where there is no such device. */
+static inline unsigned local_blocks(struct local_block *out) {
+  int fd = open("/dev/tcm", O_RDWR);
+  struct tcm_info info;
+  unsigned count = 0;
+  if (fd < 0 || ioctl(fd, TCM_INFO_GET, &info) != 0) {
+    printf("local memory: none (/dev/tcm absent or refuses its ioctl)\n");
+    if (fd >= 0) close(fd);
+    return 0;
+  }
+  for (uint32_t b = 0; b < info.block_num && count < most_local_blocks; ++b) {
+    struct tcm_block_info i = {.block_id = b};
+    if (ioctl(fd, TCM_BLOCK_INFO_GET, &i) != 0) break;
+    out[count++] = (struct local_block){i.phys, i.size, i.cpu_affinity_mask};
+    printf("local memory: /dev/tcm block %u phys %#llx size %#llx cpus %#llx\n", b, (unsigned long long)i.phys,
+           (unsigned long long)i.size, (unsigned long long)i.cpu_affinity_mask);
+  }
+  close(fd);
+  return count;
+}
+/* Block `block` of the local-memory device, mapped shared; NULL on failure. */
+static inline unsigned char *map_local(unsigned block, size_t *bytes) {
+  int fd = open("/dev/tcm", O_RDWR);
+  struct tcm_info info;
+  if (fd < 0 || ioctl(fd, TCM_INFO_GET, &info) != 0 || block >= info.block_num) {
+    if (fd >= 0) close(fd);
+    return NULL;
+  }
+  void *p = mmap(NULL, info.block_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)(block * info.block_size));
+  close(fd);
+  *bytes = info.block_size;
+  return p == MAP_FAILED ? NULL : p;
 }
 #endif
 
