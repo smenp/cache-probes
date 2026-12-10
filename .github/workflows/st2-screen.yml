@@ -1,0 +1,63 @@
+# AArch64 pair-store forms (st2/st2_bench.c): one segment store (st2) against
+# zip1, zip2 and two plain stores, L1-resident, the two forms interleaved in
+# each job. Cobalt 100 (Neoverse N2, ubuntu-24.04-arm) and Apple M1 (macos-14,
+# macos-15); several jobs each, so each model shows on more than one machine.
+name: st2-screen
+on:
+  push:
+    branches: [st2-screen]
+jobs:
+  st2:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04-arm, n: 1}
+          - {os: ubuntu-24.04-arm, n: 2}
+          - {os: ubuntu-24.04-arm, n: 3}
+          - {os: ubuntu-24.04-arm, n: 4}
+          - {os: macos-14, n: 5}
+          - {os: macos-14, n: 6}
+          - {os: macos-15, n: 7}
+          - {os: macos-15, n: 8}
+    runs-on: ${{ matrix.os }}
+    name: st2-${{ matrix.n }}-${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: probe
+        shell: bash
+        run: |
+          mkdir -p out
+          {
+            echo "job ${{ matrix.n }} ${{ matrix.os }} runner=$RUNNER_NAME image=$ImageVersion"
+            uname -a
+            if [ "$RUNNER_OS" = Linux ]; then
+              lscpu
+              grep -m4 -E 'CPU implementer|CPU part|Features' /proc/cpuinfo
+            else
+              sysctl -n machdep.cpu.brand_string hw.perflevel0.l1dcachesize hw.perflevel0.cachelinesize
+            fi
+            cc --version | head -1
+          } > out/info.txt 2>&1
+          cc -O2 st2/st2_bench.c -o st2_neon
+          bins=st2_neon
+          if [ "$RUNNER_OS" = Linux ]; then
+            cc -O2 -march=armv8.2-a+sve -DWITH_SVE st2/st2_bench.c -o st2_sve
+            bins="$bins st2_sve"
+            objdump -d --no-show-raw-insn st2_sve > out/st2_sve.dis
+          else
+            otool -tv st2_neon > out/st2_neon.dis
+          fi
+          for r in 1 2 3; do
+            for b in $bins; do
+              echo "== run $r $b" >> out/st2.txt
+              ./$b 31 >> out/st2.txt 2>&1 || echo "exit $?" >> out/st2.txt
+            done
+          done
+          cat out/info.txt out/st2.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: st2-${{ matrix.n }}
+          path: out/
